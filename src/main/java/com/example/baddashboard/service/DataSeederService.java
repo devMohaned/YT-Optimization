@@ -12,6 +12,7 @@ import java.util.SplittableRandom;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -58,6 +59,7 @@ public class DataSeederService {
 		}
 	}
 
+	@CacheEvict(cacheNames = "badDashboardByRange", allEntries = true)
 	public SeedResponse seed(long orders, boolean force) {
 		Instant startedAt = Instant.now();
 		ensureOrdersTable();
@@ -83,6 +85,7 @@ public class DataSeederService {
 		return new TableCountResponse(count("dashboard_order"));
 	}
 
+	@CacheEvict(cacheNames = "badDashboardByRange", allEntries = true)
 	public void clearAll() {
 		jdbc.execute("""
 				DO $$

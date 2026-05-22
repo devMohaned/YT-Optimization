@@ -15,6 +15,7 @@ import java.util.function.Supplier;
 
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -43,6 +44,7 @@ public class BadDashboardService {
 		this.dashboardQueryExecutor = dashboardQueryExecutor;
 	}
 
+	@Cacheable(cacheNames = "badDashboardByRange", key = "T(String).valueOf(#from) + '|' + T(String).valueOf(#to)")
 	public DashboardResponse loadDashboard(Instant from, Instant to) {
 		if (!badModeEnabled) {
 			throw new IllegalStateException("Bad dashboard mode is disabled. Enable dashboard.bad.enabled=true.");

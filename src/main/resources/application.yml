@@ -1,6 +1,11 @@
 spring:
   application:
     name: bad-dashboard-demo
+  cache:
+    type: caffeine
+    cache-names: badDashboardByRange
+    caffeine:
+      spec: maximumSize=500,expireAfterWrite=300s
   datasource:
     url: jdbc:postgresql://localhost:5432/bad_dashboard
     username: dashboard
