@@ -1,11 +1,14 @@
 package com.example.baddashboard.service;
 
 import java.math.BigDecimal;
+import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
-import java.util.*;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -22,6 +25,7 @@ import lombok.RequiredArgsConstructor;
 @RequiredArgsConstructor
 public class BadDashboardService {
 	private final JdbcTemplate jdbc;
+
 	@Value("${dashboard.bad.enabled:true}")
 	private boolean badModeEnabled;
 
@@ -35,108 +39,124 @@ public class BadDashboardService {
 		}
 
 		BadSqlMeter meter = new BadSqlMeter();
-		OrdersSection orders = orders(from, to, meter);
+		OrdersSection orders = optimizedOrders(from, to, meter);
 
-		return new DashboardResponse(orders, new BadQueryDebug(meter.value(), "DELIBERATELY_BAD_SQL_FOR_DEMO_ONLY",
-				List.of("Every response field uses its own SQL statement.",
-						"Whole table is sorted inside a MATERIALIZED CTE before filtering.",
-						"LOWER(CAST(column AS TEXT)) is used around status filters.",
-						"Several totals are calculated in Java after loading many rows.",
-						"Maps are calculated by looping known values and issuing one query per value instead of GROUP BY.")));
+		return new DashboardResponse(orders,
+				new BadQueryDebug(meter.value(), "BETTER_SQL_FEWER_ROUND_TRIPS",
+						List.of("Single aggregate statement computes all high-level counters and sums.",
+								"Status counters use COUNT(*) FILTER (WHERE ...) in one query.",
+								"Channel and category maps use grouped queries instead of one query per value.",
+								"Daily counts use generate_series with one grouped query and a left join.")));
 	}
 
-	private OrdersSection orders(Instant from, Instant to, BadSqlMeter meter) {
-		long total = countBetween("dashboard_order", from, to, meter);
-		long created = countStatus("dashboard_order", "status", "CREATED", from, to, meter);
-		long confirmed = countStatus("dashboard_order", "status", "CONFIRMED", from, to, meter);
-		long completed = countStatus("dashboard_order", "status", "COMPLETED", from, to, meter);
-		long cancelled = countStatus("dashboard_order", "status", "CANCELLED", from, to, meter);
-		long rejected = countStatus("dashboard_order", "status", "REJECTED", from, to, meter);
-		long expired = countStatus("dashboard_order", "status", "EXPIRED", from, to, meter);
-		long failed = countStatus("dashboard_order", "status", "FAILED", from, to, meter);
-		long firstOrders = countBoolean("dashboard_order", "first_order", true, from, to, meter);
-		BigDecimal gross = sumColumnJavaSide("dashboard_order", "amount", from, to, meter);
-		BigDecimal avg = avgColumnJavaSide("dashboard_order", "amount", from, to, meter);
-		BigDecimal fees = sumColumnJavaSide("dashboard_order", "fee_amount", from, to, meter);
-		BigDecimal commission = sumColumnJavaSide("dashboard_order", "commission_amount", from, to, meter);
-		Map<String, Long> byChannel = countMapByValues("dashboard_order", "channel", CHANNELS, from, to, meter);
-		Map<String, Long> byCategory = countMapByValues("dashboard_order", "product_category", CATEGORIES, from, to,
-				meter);
-		List<DailyMetric> daily = dailyCountsVeryBad("dashboard_order", from, to, 14, meter);
-		return new OrdersSection(total, created, confirmed, completed, cancelled, rejected, expired, failed,
-				firstOrders, gross, avg, fees, commission, byChannel, byCategory, daily);
+	private OrdersSection optimizedOrders(Instant from, Instant to, BadSqlMeter meter) {
+		OrdersAggregates aggregates = aggregateOrdersInOneQuery(from, to, meter);
+		Map<String, Long> byChannel = groupedCountByColumn("channel", CHANNELS, from, to, meter);
+		Map<String, Long> byCategory = groupedCountByColumn("product_category", CATEGORIES, from, to, meter);
+		List<DailyMetric> daily = dailyCountsInOneQuery(from, to, 14, meter);
+
+		return new OrdersSection(aggregates.totalOrders(), aggregates.createdOrders(), aggregates.confirmedOrders(),
+				aggregates.completedOrders(), aggregates.cancelledOrders(), aggregates.rejectedOrders(),
+				aggregates.expiredOrders(), aggregates.failedOrders(), aggregates.firstOrders(),
+				aggregates.grossOrderAmount(), aggregates.averageOrderAmount(), aggregates.totalFees(),
+				aggregates.totalCommission(), byChannel, byCategory, daily);
 	}
 
-	private long countBetween(String table, Instant from, Instant to, BadSqlMeter meter) {
-		String sql = "WITH sorted_all AS MATERIALIZED (SELECT * FROM " + table + " ORDER BY created_at DESC) "
-				+ "SELECT COUNT(*) FROM sorted_all WHERE created_at >= ? AND created_at < ?";
-		return queryForLong(sql, meter, Timestamp.from(from), Timestamp.from(to));
-	}
+	private OrdersAggregates aggregateOrdersInOneQuery(Instant from, Instant to, BadSqlMeter meter) {
+		String sql = """
+				SELECT
+				    COUNT(*) AS total_orders,
+				    COUNT(*) FILTER (WHERE status = 'CREATED') AS created_orders,
+				    COUNT(*) FILTER (WHERE status = 'CONFIRMED') AS confirmed_orders,
+				    COUNT(*) FILTER (WHERE status = 'COMPLETED') AS completed_orders,
+				    COUNT(*) FILTER (WHERE status = 'CANCELLED') AS cancelled_orders,
+				    COUNT(*) FILTER (WHERE status = 'REJECTED') AS rejected_orders,
+				    COUNT(*) FILTER (WHERE status = 'EXPIRED') AS expired_orders,
+				    COUNT(*) FILTER (WHERE status = 'FAILED') AS failed_orders,
+				    COUNT(*) FILTER (WHERE first_order = true) AS first_orders,
+				    COALESCE(SUM(amount), 0) AS gross_order_amount,
+				    COALESCE(AVG(amount), 0) AS average_order_amount,
+				    COALESCE(SUM(fee_amount), 0) AS total_fees,
+				    COALESCE(SUM(commission_amount), 0) AS total_commission
+				FROM dashboard_order
+				WHERE created_at >= ? AND created_at < ?
+				""";
 
-	private long countStatus(String table, String column, String status, Instant from, Instant to, BadSqlMeter meter) {
-		String sql = "WITH sorted_all AS MATERIALIZED (SELECT * FROM " + table + " ORDER BY created_at DESC) "
-				+ "SELECT COUNT(*) FROM sorted_all WHERE created_at >= ? AND created_at < ? " + "AND LOWER(CAST("
-				+ column + " AS TEXT)) = LOWER(?)";
-		return queryForLong(sql, meter, Timestamp.from(from), Timestamp.from(to), status);
-	}
+		meter.increment();
+		OrdersAggregates result = jdbc.queryForObject(sql,
+				(rs, rowNum) -> new OrdersAggregates(rs.getLong("total_orders"), rs.getLong("created_orders"),
+						rs.getLong("confirmed_orders"), rs.getLong("completed_orders"), rs.getLong("cancelled_orders"),
+						rs.getLong("rejected_orders"), rs.getLong("expired_orders"), rs.getLong("failed_orders"),
+						rs.getLong("first_orders"), rs.getBigDecimal("gross_order_amount"),
+						rs.getBigDecimal("average_order_amount"), rs.getBigDecimal("total_fees"),
+						rs.getBigDecimal("total_commission")),
+				Timestamp.from(from), Timestamp.from(to));
 
-	private long countBoolean(String table, String column, boolean value, Instant from, Instant to, BadSqlMeter meter) {
-		String sql = "WITH sorted_all AS MATERIALIZED (SELECT * FROM " + table + " ORDER BY created_at DESC) "
-				+ "SELECT COUNT(*) FROM sorted_all WHERE created_at >= ? AND created_at < ? AND CAST(" + column
-				+ " AS TEXT) = ?";
-		return queryForLong(sql, meter, Timestamp.from(from), Timestamp.from(to), String.valueOf(value));
-	}
-
-	private Map<String, Long> countMapByValues(String table, String column, List<String> values, Instant from,
-			Instant to, BadSqlMeter meter) {
-		Map<String, Long> result = new LinkedHashMap<>();
-		for (String value : values) {
-			result.put(value, countStatus(table, column, value, from, to, meter));
+		if (result == null) {
+			return new OrdersAggregates(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, BigDecimal.ZERO, BigDecimal.ZERO,
+					BigDecimal.ZERO, BigDecimal.ZERO);
 		}
 		return result;
 	}
 
-	private BigDecimal sumColumnJavaSide(String table, String column, Instant from, Instant to, BadSqlMeter meter) {
-		String sql = "WITH sorted_all AS MATERIALIZED (SELECT * FROM " + table + " ORDER BY created_at DESC) "
-				+ "SELECT " + column + " FROM sorted_all WHERE created_at >= ? AND created_at < ?";
-		meter.increment();
-		List<BigDecimal> values = jdbc.queryForList(sql, BigDecimal.class, Timestamp.from(from), Timestamp.from(to));
-		return values.stream().filter(Objects::nonNull).reduce(BigDecimal.ZERO, BigDecimal::add);
-	}
+	private Map<String, Long> groupedCountByColumn(String column, List<String> knownValues, Instant from, Instant to,
+			BadSqlMeter meter) {
+		String sql = """
+				SELECT %s AS key, COUNT(*) AS value
+				FROM dashboard_order
+				WHERE created_at >= ? AND created_at < ?
+				GROUP BY %s
+				""".formatted(column, column);
 
-	private BigDecimal avgColumnJavaSide(String table, String column, Instant from, Instant to, BadSqlMeter meter) {
-		String sql = "WITH sorted_all AS MATERIALIZED (SELECT * FROM " + table + " ORDER BY created_at DESC) "
-				+ "SELECT " + column + " FROM sorted_all WHERE created_at >= ? AND created_at < ?";
 		meter.increment();
-		List<BigDecimal> values = jdbc.queryForList(sql, BigDecimal.class, Timestamp.from(from), Timestamp.from(to));
-		if (values.isEmpty())
-			return BigDecimal.ZERO;
-		BigDecimal sum = values.stream().filter(Objects::nonNull).reduce(BigDecimal.ZERO, BigDecimal::add);
-		return sum.divide(BigDecimal.valueOf(values.size()), 2, java.math.RoundingMode.HALF_UP);
-	}
+		List<ValueCount> rows = jdbc.query(sql,
+				(rs, rowNum) -> new ValueCount(rs.getString("key"), rs.getLong("value")), Timestamp.from(from),
+				Timestamp.from(to));
 
-	private List<DailyMetric> dailyCountsVeryBad(String table, Instant from, Instant to, int days, BadSqlMeter meter) {
-		List<DailyMetric> result = new ArrayList<>();
-		LocalDate end = LocalDate.ofInstant(to, ZoneOffset.UTC);
-		LocalDate start = end.minusDays(days - 1L);
-		for (int i = 0; i < days; i++) {
-			LocalDate day = start.plusDays(i);
-			Instant dayStart = day.atStartOfDay().toInstant(ZoneOffset.UTC);
-			Instant dayEnd = day.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC);
-			Instant effectiveStart = dayStart.isBefore(from) ? from : dayStart;
-			Instant effectiveEnd = dayEnd.isAfter(to) ? to : dayEnd;
-			if (effectiveStart.isBefore(effectiveEnd)) {
-				result.add(new DailyMetric(day.toString(), countBetween(table, effectiveStart, effectiveEnd, meter)));
-			} else {
-				result.add(new DailyMetric(day.toString(), 0));
+		Map<String, Long> result = new LinkedHashMap<>();
+		for (String value : knownValues) {
+			result.put(value, 0L);
+		}
+		for (ValueCount row : rows) {
+			if (result.containsKey(row.key())) {
+				result.put(row.key(), row.value());
 			}
 		}
 		return result;
 	}
 
-	private long queryForLong(String sql, BadSqlMeter meter, Object... args) {
+	private List<DailyMetric> dailyCountsInOneQuery(Instant from, Instant to, int days, BadSqlMeter meter) {
+		LocalDate end = LocalDate.ofInstant(to, ZoneOffset.UTC);
+		LocalDate start = end.minusDays(days - 1L);
+
+		String sql = """
+				WITH days AS (
+				    SELECT generate_series(?::date, ?::date, interval '1 day')::date AS day
+				),
+				counts AS (
+				    SELECT date_trunc('day', created_at)::date AS day, COUNT(*) AS value
+				    FROM dashboard_order
+				    WHERE created_at >= ? AND created_at < ?
+				    GROUP BY date_trunc('day', created_at)::date
+				)
+				SELECT days.day, COALESCE(counts.value, 0) AS value
+				FROM days
+				LEFT JOIN counts ON counts.day = days.day
+				ORDER BY days.day
+				""";
+
 		meter.increment();
-		Long value = jdbc.queryForObject(sql, Long.class, args);
-		return value == null ? 0L : value;
+		return jdbc.query(sql,
+				(rs, rowNum) -> new DailyMetric(rs.getDate("day").toLocalDate().toString(), rs.getLong("value")),
+				Date.valueOf(start), Date.valueOf(end), Timestamp.from(from), Timestamp.from(to));
+	}
+
+	private record OrdersAggregates(long totalOrders, long createdOrders, long confirmedOrders, long completedOrders,
+			long cancelledOrders, long rejectedOrders, long expiredOrders, long failedOrders, long firstOrders,
+			BigDecimal grossOrderAmount, BigDecimal averageOrderAmount, BigDecimal totalFees,
+			BigDecimal totalCommission) {
+	}
+
+	private record ValueCount(String key, long value) {
 	}
 }

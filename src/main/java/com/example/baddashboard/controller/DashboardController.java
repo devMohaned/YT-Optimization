@@ -32,12 +32,10 @@ public class DashboardController {
 
 	@GetMapping("/bad/sql-samples")
 	public Map<String, Object> badSqlSamples() {
-		return Map.of("warning",
-				"These are intentionally bad. Do not copy into production unless you enjoy database fires.", "patterns",
-				List.of("WITH sorted_all AS MATERIALIZED (SELECT * FROM dashboard_order ORDER BY created_at DESC) SELECT COUNT(*) FROM sorted_all WHERE created_at >= ? AND created_at < ?",
-						"WITH sorted_all AS MATERIALIZED (SELECT * FROM dashboard_order ORDER BY created_at DESC) SELECT COUNT(*) FROM sorted_all WHERE LOWER(CAST(status AS TEXT)) = LOWER(?)",
-						"Loop order statuses and run one COUNT query per status instead of GROUP BY",
-						"SELECT amount FROM dashboard_order ... then sum all rows in Java instead of SELECT SUM(amount)",
-						"SELECT fee_amount and commission_amount separately and aggregate in Java"));
+		return Map.of("warning", "These are optimized replacements focused on fewer round trips.", "patterns",
+				List.of("Single aggregate query with COUNT(*) FILTER (WHERE status = ...), SUM(...), AVG(...)",
+						"GROUP BY channel once for all channel counters",
+						"GROUP BY product_category once for all category counters",
+						"generate_series + one grouped daily count query instead of one query per day"));
 	}
 }
