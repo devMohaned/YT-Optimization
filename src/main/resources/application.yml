@@ -1,0 +1,38 @@
+spring:
+  application:
+    name: bad-dashboard-demo
+  datasource:
+    url: jdbc:postgresql://localhost:5432/bad_dashboard
+    username: dashboard
+    password: dashboard
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: false
+        jdbc:
+          batch_size: 1000
+    show-sql: false
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
+
+dashboard:
+  bad:
+    enabled: true
+  seed:
+    auto-run: false
+    orders: 500000
+    random-seed: 20260522
+    batch-size: 5000
