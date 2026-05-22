@@ -103,25 +103,58 @@ public class DataSeederService {
 
 	private void ensureOrdersTable() {
 		jdbc.execute("""
-				CREATE TABLE IF NOT EXISTS dashboard_order (
-				    id BIGSERIAL PRIMARY KEY,
-				    order_reference VARCHAR(80) NOT NULL UNIQUE,
-				    user_id BIGINT NOT NULL,
-				    merchant_id BIGINT NOT NULL,
-				    merchant_name VARCHAR(120) NOT NULL,
-				    product_category VARCHAR(64) NOT NULL,
-				    channel VARCHAR(32) NOT NULL,
-				    currency VARCHAR(3) NOT NULL,
-				    amount NUMERIC(19, 2) NOT NULL,
-				    fee_amount NUMERIC(19, 2) NOT NULL,
-				    commission_amount NUMERIC(19, 2) NOT NULL,
-				    installment_count INTEGER NOT NULL,
-				    risk_score INTEGER NOT NULL,
-				    first_order BOOLEAN NOT NULL,
-				    status VARCHAR(32) NOT NULL,
-				    created_at TIMESTAMP NOT NULL,
-				    updated_at TIMESTAMP NOT NULL
-				)
+				        CREATE TABLE IF NOT EXISTS dashboard_order (
+				id BIGSERIAL PRIMARY KEY,
+				order_reference VARCHAR(80) NOT NULL UNIQUE,
+				user_id BIGINT NOT NULL,
+				merchant_id BIGINT NOT NULL,
+				merchant_name VARCHAR(120) NOT NULL,
+				product_category VARCHAR(64) NOT NULL,
+				channel VARCHAR(32) NOT NULL,
+				currency VARCHAR(3) NOT NULL,
+				amount NUMERIC(19, 2) NOT NULL,
+				fee_amount NUMERIC(19, 2) NOT NULL,
+				commission_amount NUMERIC(19, 2) NOT NULL,
+				installment_count INTEGER NOT NULL,
+				risk_score INTEGER NOT NULL,
+				first_order BOOLEAN NOT NULL,
+				status VARCHAR(32) NOT NULL,
+				created_at TIMESTAMP NOT NULL,
+				updated_at TIMESTAMP NOT NULL
+				        )
+				        """);
+
+		// Core range predicate used by all dashboard queries.
+		jdbc.execute("""
+				CREATE INDEX IF NOT EXISTS idx_dashboard_order_created_at
+				ON dashboard_order (created_at)
+				""");
+
+		// Drop old range-first composites if they exist.
+		jdbc.execute("DROP INDEX IF EXISTS idx_dashboard_order_created_at_status");
+		jdbc.execute("DROP INDEX IF EXISTS idx_dashboard_order_created_at_first_order");
+		jdbc.execute("DROP INDEX IF EXISTS idx_dashboard_order_created_at_channel");
+		jdbc.execute("DROP INDEX IF EXISTS idx_dashboard_order_created_at_category");
+
+		// Equality-first, then range to match Postgres composite index leftmost rules.
+		jdbc.execute("""
+				CREATE INDEX IF NOT EXISTS idx_dashboard_order_status_created_at
+				ON dashboard_order (status, created_at)
+				""");
+
+		jdbc.execute("""
+				CREATE INDEX IF NOT EXISTS idx_dashboard_order_first_order_created_at
+				ON dashboard_order (first_order, created_at)
+				""");
+
+		jdbc.execute("""
+				CREATE INDEX IF NOT EXISTS idx_dashboard_order_channel_created_at
+				ON dashboard_order (channel, created_at)
+				""");
+
+		jdbc.execute("""
+				CREATE INDEX IF NOT EXISTS idx_dashboard_order_category_created_at
+				ON dashboard_order (product_category, created_at)
 				""");
 	}
 

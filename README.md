@@ -110,6 +110,18 @@ See sample intentionally bad SQL patterns:
 curl "http://localhost:8080/api/v1/dashboard/bad/sql-samples"
 ```
 
+Run EXPLAIN ANALYZE for dashboard queries:
+
+```bash
+curl "http://localhost:8080/api/v1/dashboard/bad/explain-analyze"
+```
+
+Run EXPLAIN ANALYZE for a custom period:
+
+```bash
+curl "http://localhost:8080/api/v1/dashboard/bad/explain-analyze?from=2026-01-01T00:00:00Z&to=2026-05-22T00:00:00Z"
+```
+
 ## Call the bad dashboard API (Windows PowerShell)
 
 Default period is the last 30 days:
@@ -128,6 +140,18 @@ See sample intentionally bad SQL patterns:
 
 ```powershell
 curl -Method GET "http://localhost:8080/api/v1/dashboard/bad/sql-samples"
+```
+
+Run EXPLAIN ANALYZE for dashboard queries:
+
+```powershell
+curl -Method GET "http://localhost:8080/api/v1/dashboard/bad/explain-analyze"
+```
+
+Run EXPLAIN ANALYZE for a custom period:
+
+```powershell
+curl -Method GET "http://localhost:8080/api/v1/dashboard/bad/explain-analyze?from=2026-01-01T00:00:00Z&to=2026-05-22T00:00:00Z"
 ```
 
 ## Main package structure
