@@ -9,7 +9,11 @@ import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -19,12 +23,10 @@ import com.example.baddashboard.dto.DashboardResponse.BadQueryDebug;
 import com.example.baddashboard.dto.DashboardResponse.DailyMetric;
 import com.example.baddashboard.dto.DashboardResponse.OrdersSection;
 
-import lombok.RequiredArgsConstructor;
-
 @Service
-@RequiredArgsConstructor
 public class BadDashboardService {
 	private final JdbcTemplate jdbc;
+	private final Executor dashboardQueryExecutor;
 
 	@Value("${dashboard.bad.enabled:true}")
 	private boolean badModeEnabled;
@@ -35,6 +37,12 @@ public class BadDashboardService {
 	private static final List<String> CATEGORIES = List.of("Electronics", "Fashion", "Groceries", "Beauty", "Gaming",
 			"Furniture", "Travel", "Education", "Bills");
 
+	public BadDashboardService(JdbcTemplate jdbc,
+			@Qualifier("dashboardQueryExecutor") Executor dashboardQueryExecutor) {
+		this.jdbc = jdbc;
+		this.dashboardQueryExecutor = dashboardQueryExecutor;
+	}
+
 	public DashboardResponse loadDashboard(Instant from, Instant to) {
 		if (!badModeEnabled) {
 			throw new IllegalStateException("Bad dashboard mode is disabled. Enable dashboard.bad.enabled=true.");
@@ -43,9 +51,10 @@ public class BadDashboardService {
 		BadSqlMeter meter = new BadSqlMeter();
 		OrdersSection orders = optimizedOrders(from, to, meter);
 
-		return new DashboardResponse(orders, new BadQueryDebug(meter.value(), "EQUALITY_THEN_RANGE",
-				List.of("Composite indexes are defined as equality column first, then created_at range.",
-						"Status, first_order, channel, and category queries all use equality + date range predicates.",
+		return new DashboardResponse(orders, new BadQueryDebug(meter.value(), "EQUALITY_THEN_RANGE_ASYNC",
+				List.of("Independent query blocks execute concurrently with CompletableFuture.",
+						"Executor pool is bounded: core=4, max=8.",
+						"Status, first_order, channel, and category queries use equality + date range predicates.",
 						"Daily counts remain a pure date-range aggregation with generate_series.")));
 	}
 
@@ -142,17 +151,34 @@ public class BadDashboardService {
 	}
 
 	private OrdersSection optimizedOrders(Instant from, Instant to, BadSqlMeter meter) {
-		CoreAggregates core = coreAggregates(from, to, meter);
-		Map<String, Long> statusCounts = countByStatusEqualityThenRange(from, to, meter);
-		long firstOrders = countFirstOrdersEqualityThenRange(from, to, meter);
-		Map<String, Long> byChannel = countByChannelEqualityThenRange(from, to, meter);
-		Map<String, Long> byCategory = countByCategoryEqualityThenRange(from, to, meter);
-		List<DailyMetric> daily = dailyCountsInOneQuery(from, to, 14, meter);
+		CompletableFuture<CoreAggregates> coreFuture = async(() -> coreAggregates(from, to, meter));
+		CompletableFuture<Map<String, Long>> statusCountsFuture = async(
+				() -> countByStatusEqualityThenRange(from, to, meter));
+		CompletableFuture<Long> firstOrdersFuture = async(() -> countFirstOrdersEqualityThenRange(from, to, meter));
+		CompletableFuture<Map<String, Long>> byChannelFuture = async(
+				() -> countByChannelEqualityThenRange(from, to, meter));
+		CompletableFuture<Map<String, Long>> byCategoryFuture = async(
+				() -> countByCategoryEqualityThenRange(from, to, meter));
+		CompletableFuture<List<DailyMetric>> dailyFuture = async(() -> dailyCountsInOneQuery(from, to, 14, meter));
+
+		CompletableFuture.allOf(coreFuture, statusCountsFuture, firstOrdersFuture, byChannelFuture, byCategoryFuture,
+				dailyFuture).join();
+
+		CoreAggregates core = coreFuture.join();
+		Map<String, Long> statusCounts = statusCountsFuture.join();
+		long firstOrders = firstOrdersFuture.join();
+		Map<String, Long> byChannel = byChannelFuture.join();
+		Map<String, Long> byCategory = byCategoryFuture.join();
+		List<DailyMetric> daily = dailyFuture.join();
 
 		return new OrdersSection(core.totalOrders(), read(statusCounts, "CREATED"), read(statusCounts, "CONFIRMED"),
 				read(statusCounts, "COMPLETED"), read(statusCounts, "CANCELLED"), read(statusCounts, "REJECTED"),
 				read(statusCounts, "EXPIRED"), read(statusCounts, "FAILED"), firstOrders, core.grossOrderAmount(),
 				core.averageOrderAmount(), core.totalFees(), core.totalCommission(), byChannel, byCategory, daily);
+	}
+
+	private <T> CompletableFuture<T> async(Supplier<T> supplier) {
+		return CompletableFuture.supplyAsync(supplier, dashboardQueryExecutor);
 	}
 
 	private CoreAggregates coreAggregates(Instant from, Instant to, BadSqlMeter meter) {
